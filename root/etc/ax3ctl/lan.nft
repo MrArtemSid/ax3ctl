@@ -1,0 +1,21 @@
+# Separate from fw4; replace only our own table in one transaction.
+destroy table inet ax3ctl
+table inet ax3ctl {
+    chain lan_tproxy {
+        meta l4proto { tcp, udp } tproxy to :12346 meta mark set meta mark & 0xffffff00 | 0x80 counter accept
+        # No transparent socket during respawn: don't silently forward to WAN.
+        counter drop
+    }
+    chain mangle_prerouting_lan {
+        type filter hook prerouting priority mangle - 1; policy accept;
+        iifname != "br-lan" return
+        ct direction reply return
+        fib daddr type { local, broadcast, anycast, multicast } return
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+        ip6 daddr { ::/127, ::ffff:0.0.0.0/96, 64:ff9b::/96, 100::/64, 2001::/32, 2001:10::/28, 2001:20::/28, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, ff00::/8 } return
+        ip dscp 0x04 counter return
+        ip6 dscp 0x04 counter return
+        meta mark & 0x10000 == 0x10000 counter return
+        meta l4proto { tcp, udp } jump lan_tproxy
+    }
+}

@@ -1,0 +1,2 @@
+config ax3ctl 'main'
+	option enabled '0'

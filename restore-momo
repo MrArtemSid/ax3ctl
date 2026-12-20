@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run from the private backup directory. Restore only manager switches.
+set -eu
+cd "$(dirname "$0")"
+test -f momo && test -f firewall && test -f import.json
+exec 8>migration.lock
+flock -x 8
+if [ "${1:-}" = timer ]; then
+    [ -f armed ] || exit 0
+    mv armed expired
+fi
+running() {
+    service=$(ubus -t 2 call service list "{\"name\":\"$1\"}") || exit 1
+    [ -n "$service" ] || exit 1
+    state=$(printf '%s\n' "$service" | jsonfilter -e "@.$1.instances.$2.running") || {
+        # A missing instance is normal; a failed service query is not.
+        printf '%s\n' "$service" | jsonfilter -e '@' >/dev/null || exit 1
+        state=false
+    }
+    case "$state" in true) return 0;; false|'') return 1;; *) exit 1;; esac
+}
+
+/etc/init.d/ax3ctl disable || :
+# Stop while enabled: service_stopped must not remove the nft guard.
+# An early timer rollback can find Momo still running and no AX3CTL.
+legacy=0
+if running ax3ctl core; then
+    /etc/init.d/ax3ctl stop || { echo 'AX3CTL stop failed' >&2; exit 1; }
+elif running momo momo; then
+    legacy=1
+fi
+handoff_safe() {
+    if running ax3ctl core; then return 1; fi
+    if ! pidof sing-box >/dev/null; then legacy=0; return 0; fi
+    # Momo's procd PID may be its shell, not the sing-box child.
+    [ "$legacy" = 1 ] && running momo momo
+}
+n=12
+until handoff_safe; do
+    [ "$n" -gt 0 ] || { echo 'AX3CTL or unowned sing-box still running' >&2; exit 1; }
+    n=$((n - 1))
+    sleep 1
+done
+uci set ax3ctl.main.enabled=0
+uci commit ax3ctl
+uci set momo.config.enabled=1
+uci commit momo
+uci -q delete firewall.momo.enabled || :
+uci commit firewall
+/etc/init.d/momo enable
+handoff_safe || exit 1
+if [ "$legacy" = 0 ] || ! nft list table inet momo >/dev/null 2>&1; then
+    /etc/init.d/momo restart
+fi
+for n in $(seq 1 45); do
+    if running momo momo && nft list table inet momo >/dev/null 2>&1 &&
+        netstat -lntp | grep -q ':::12346 .*sing-box' && netstat -lntp | grep -q ':::5354 .*sing-box'; then
+        if running ax3ctl core; then echo 'AX3CTL is running again' >&2; exit 1; fi
+        /usr/libexec/ax3ctl-net down
+        echo 'Momo restored'
+        exit 0
+    fi
+    sleep 1
+done
+echo 'Momo did not become ready; inspect locally' >&2
+exit 1

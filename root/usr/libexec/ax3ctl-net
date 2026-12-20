@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+# Avoid 80/81: old manager flushes both on stop even when TUN is off.
+case "${1:-}" in
+up)
+    nft -c -f /etc/ax3ctl/lan.nft
+    for f in -4 -6; do
+        routes=$(ip "$f" route show table 1081 2>/dev/null || :)
+        case "$routes" in ''|'local default dev lo'*) ;; *) exit 1;; esac
+        rules=$(ip "$f" rule show)
+        rules=$(printf '%s\n' "$rules" | awk '$1 == "1025:" { $1=$1; print }')
+        case "$rules" in
+            ''|'1025: from all fwmark 0x80/0xff lookup 1081') ;;
+            *) exit 1;;
+        esac
+        ip "$f" route replace local default dev lo table 1081
+        [ -n "$rules" ] || ip "$f" rule add pref 1025 fwmark 0x80/0xff lookup 1081
+    done
+    nft -f /etc/ax3ctl/lan.nft
+    ;;
+down)
+    nft destroy table inet ax3ctl
+    for f in -4 -6; do
+        ip "$f" rule del pref 1025 fwmark 0x80/0xff lookup 1081 2>/dev/null || :
+        ip "$f" route del local default dev lo table 1081 2>/dev/null || :
+    done
+    ;;
+*) exit 2;;
+esac

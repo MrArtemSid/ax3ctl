@@ -1,0 +1,66 @@
+#!/bin/sh
+# Private stdin from ax3ctl; never forward checker diagnostics to rpcd or syslog.
+set -eu
+umask 077
+case "${1:-}" in check|apply) ;; *) exit 2;; esac
+cd /etc/ax3ctl
+exec 9>/etc/ax3ctl/.apply.lock
+flock -n 9 || exit 6
+stage=$(mktemp /tmp/ax3-check.XXXXXX)
+trap 'rm -f "$stage"' EXIT
+cat >"$stage"
+sing-box check -D /etc/ax3ctl -c "$stage"
+unchanged() {
+    current=$(sha256sum config.json) || return 1
+    [ "${current%% *}" = "$2" ]
+}
+unchanged "$@" || exit 3
+[ "$1" = apply ] || exit 0
+[ -z "$(uci changes ax3ctl)" ] || exit 6
+[ "$(uci -q get ax3ctl.main.enabled)" = 1 ] || exit 6
+[ "$(uci -q get momo.config.enabled || :)" != 1 ] || exit 6
+init=/etc/init.d/ax3ctl
+pid() { ubus call service list '{"name":"ax3ctl"}' | jsonfilter -e '@.ax3ctl.instances.core.pid'; }
+old=$(pid); [ -n "$old" ] || exit 6
+healthy() {
+    id=$(pid) || return 1
+    [ -n "$id" ] && [ "$id" != "$1" ] || return 1
+    [ "$(readlink "/proc/$id/exe")" = /usr/bin/sing-box ] || return 1
+    netstat -lntup | grep -F "$id/sing-box" | grep -q ':::5354 ' || return 1
+    nslookup -type=A -timeout=2 example.org 127.0.0.1:5354 | grep -q '^Name:' || return 1
+    status=$(/usr/bin/ax3ctl status) || return 1
+    for k in running intercepted tproxy dns provider; do
+        printf '%s' "$status" | grep -q "\"$k\":true" || return 1
+    done
+    [ "$(pid)" = "$id" ]
+}
+healthy none || exit 6
+next=$(mktemp .candidate.XXXXXX)
+prev=$(mktemp .previous.XXXXXX)
+trap 'rm -f "$stage" "$next" "$prev"' EXIT
+cp "$stage" "$next"; cmp "$stage" "$next"
+cp config.json "$prev"; cmp config.json "$prev"
+unchanged "$@" || exit 3
+mv -f "$prev" config.previous
+# Running under setsid, detached from the RPC/SSH terminal. procd keeps the
+# intercept while enabled. Roll back on a failed restart or failed checks.
+recover() {
+    trap - EXIT INT TERM
+    rm -f "$stage" "$next"
+    mv -f config.previous config.json || exit 5
+    "$init" restart || exit 5
+    for i in 1 2 3 4 5; do sleep 1; if healthy none; then exit 4; fi; done
+    exit 5
+}
+trap recover EXIT INT TERM
+mv -f "$next" config.json
+"$init" restart
+for i in 1 2 3 4 5 6; do
+    sleep 1
+    if healthy "$old" && cmp "$stage" config.json; then
+        trap - EXIT INT TERM
+        rm -f "$stage"
+        exit 0
+    fi
+done
+exit 1

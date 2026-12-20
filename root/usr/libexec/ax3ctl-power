@@ -1,0 +1,69 @@
+#!/bin/sh
+# Called with a validated boolean under the Rust controller's power lock.
+set -eu
+init=/etc/init.d/ax3ctl
+case "${1:-}" in 0|1) ;; *) exit 2;; esac
+pending=$(uci changes ax3ctl)
+[ -z "$pending" ] || exit 1
+before=$(uci -q get ax3ctl.main.enabled)
+case "$before" in 0|1) ;; *) exit 1;; esac
+[ "$(uci -q get momo.config.enabled || :)" != 1 ] || exit 1
+tables=$(nft list tables)
+if printf '%s\n' "$tables" | grep -qx 'table inet momo'; then exit 1; fi
+
+persist() {
+    uci set "ax3ctl.main.enabled=$1" && uci commit ax3ctl || {
+        uci -q revert ax3ctl.main.enabled || :
+        return 1
+    }
+}
+
+# Only enter direct mode on explicit disable. Do not silently drop all DNS
+# when the primary resolver on :5354 disappears.
+backup_dns() {
+    for port in 5055 5053; do
+        grep -qFx "server=127.0.0.1#$port" /var/etc/dnsmasq.conf.* || continue
+        nslookup -type=A -timeout=2 example.org "127.0.0.1:$port" 2>/dev/null | grep -q '^Name:' && return 0
+    done
+    return 1
+}
+
+if [ "$1" = 1 ]; then
+    if [ "$before" = 1 ] && "$init" enabled && "$init" running && nft list table inet ax3ctl >/dev/null 2>&1; then
+        exit 0
+    fi
+    nft -c -f /etc/ax3ctl/lan.nft
+    if ! "$init" running; then
+        sing-box check -D /etc/ax3ctl -c /etc/ax3ctl/config.json
+    fi
+    "$init" enable
+    [ "$before" = 1 ] || persist 1
+    "$init" start
+    "$init" enabled
+    exit 0
+fi
+
+if [ "$before" = 0 ] && ! "$init" enabled && ! "$init" running && ! nft list table inet ax3ctl >/dev/null 2>&1; then
+    exit 0
+fi
+backup_dns || exit 1
+restore_on_error() {
+    if [ "$before" = 1 ]; then
+        persist 1 || :
+        "$init" enable || :
+        "$init" start || :
+    fi
+}
+trap restore_on_error EXIT
+[ "$before" = 0 ] || persist 0
+"$init" disable
+"$init" stop
+# service_stopped removes only our table and policy rules.
+tables=$(nft list tables)
+if printf '%s\n' "$tables" | grep -qx 'table inet ax3ctl'; then exit 1; fi
+for f in -4 -6; do
+    rules=$(ip "$f" rule show)
+    if printf '%s\n' "$rules" | grep -Eq '^1025:.*lookup 1081( |$)'; then exit 1; fi
+done
+if "$init" enabled || "$init" running; then exit 1; fi
+trap - EXIT
