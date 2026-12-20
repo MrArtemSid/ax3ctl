@@ -1,0 +1,8 @@
+{
+	"admin/services/ax3ctl-hardware": {
+		"title": "AX3CTL · Ускорение",
+		"order": 91,
+		"action": { "type": "view", "path": "ax3ctl-hardware" },
+		"depends": { "acl": [ "luci-app-ax3ctl" ] }
+	}
+}

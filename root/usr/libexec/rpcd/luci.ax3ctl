@@ -1,0 +1,6 @@
+#!/bin/sh
+# Expose only the typed methods, never arbitrary CLI arguments.
+case "$1:$2" in
+    list:|call:status|call:hardware|call:select|call:set_enabled|call:editor_read|call:editor_apply|call:editor_check) exec /usr/bin/ax3ctl "$@" ;;
+    *) exit 1;;
+esac

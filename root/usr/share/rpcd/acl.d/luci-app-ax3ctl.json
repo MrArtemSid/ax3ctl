@@ -1,0 +1,7 @@
+{
+	"luci-app-ax3ctl": {
+		"description": "AX3CTL: состояние и выбор маршрута сервиса",
+		"read": { "ubus": { "luci.ax3ctl": [ "status", "hardware" ] } },
+		"write": { "ubus": { "luci.ax3ctl": [ "select", "set_enabled" ] } }
+	}
+}

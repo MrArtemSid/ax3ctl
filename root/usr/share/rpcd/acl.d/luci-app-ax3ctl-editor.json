@@ -1,0 +1,7 @@
+{
+    "luci-app-ax3ctl-editor": {
+        "description": "AX3CTL: администратор конфигурации и подписок",
+        "read": { "ubus": { "luci.ax3ctl": [ "editor_read" ] } },
+        "write": { "ubus": { "luci.ax3ctl": [ "editor_check", "editor_apply" ] } }
+    }
+}

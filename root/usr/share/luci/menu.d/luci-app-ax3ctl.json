@@ -1,0 +1,8 @@
+{
+	"admin/services/ax3ctl": {
+		"title": "AX3CTL",
+		"order": 90,
+		"action": { "type": "view", "path": "ax3ctl" },
+		"depends": { "acl": [ "luci-app-ax3ctl" ] }
+	}
+}
