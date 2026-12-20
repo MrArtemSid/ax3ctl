@@ -1,0 +1,13 @@
+/target/
+*.db
+*.db-*
+*.key
+*.pem
+*.bak*
+.env*
+/config.json
+/root/etc/ax3ctl/config.json
+/import.json
+/candidate.json
+/ax3-services.json
+/migration/
