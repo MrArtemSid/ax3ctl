@@ -157,12 +157,17 @@ fn merge(c: &Value, mut d: Value) -> Result<Value> {
     let servers = cfg["dns"]["servers"].as_array().ok_or("dns")?;
     let mut tags = BTreeSet::new();
     for s in servers {
-        if !matches!(
-            s["type"].as_str(),
-            Some("quic" | "https" | "h3" | "tls" | "fallback")
-        ) || s["tls"]["insecure"] == true
-            || !tags.insert(s["tag"].as_str().ok_or("dns")?)
-        {
+        let allowed = match s["type"].as_str() {
+            Some("quic" | "https" | "h3" | "tls" | "fallback") => s["tls"]["insecure"] != true,
+            // Only the local https-dns-proxy, with no detour or other dial options.
+            Some("tcp") => {
+                *s == json!({
+                    "type":"tcp", "tag":"he-local-5055", "server":"127.0.0.1", "server_port":5055
+                })
+            }
+            _ => false,
+        };
+        if !allowed || !tags.insert(s["tag"].as_str().ok_or("dns")?) {
             return Err("dns");
         }
     }
@@ -362,6 +367,37 @@ mod tests {
         assert!(!active_provider(&result, &json!("Compatible")));
         d["dns"]["servers"][2]["tls"] = json!({"insecure":true});
         assert!(merge(&c, d).is_err());
+    }
+    #[test]
+    fn local_https_dns_proxy_requires_exact_endpoint_and_doh_fallback() {
+        let c = conf();
+        let mut d = masked(&c).unwrap();
+        let servers = &mut d["dns"]["servers"];
+        servers.as_array_mut().unwrap().push(json!({
+            "type":"tcp", "tag":"he-local-5055", "server":"127.0.0.1", "server_port":5055
+        }));
+        servers[1]["servers"] = json!(["he-local-5055", "doh"]);
+        let result = merge(&c, d.clone()).unwrap();
+        assert_eq!(masked(&result).unwrap(), d);
+
+        for (key, value) in [
+            ("type", json!("udp")),
+            ("server", json!("127.0.0.2")),
+            ("server", json!("192.0.2.1")),
+            ("server_port", json!(53)),
+            ("server_port", json!("5055")),
+            ("detour", json!("direct-out")),
+            ("bind_interface", json!("lo")),
+        ] {
+            let mut bad = d.clone();
+            bad["dns"]["servers"][2][key] = value;
+            assert_eq!(merge(&c, bad), Err("dns"), "{key}");
+        }
+        d["dns"]["servers"][1]["servers"] = json!(["he-local-5055"]);
+        assert_eq!(merge(&c, d.clone()), Err("dns"));
+        d["dns"]["servers"][2]["tag"] = json!("other");
+        d["dns"]["servers"][1]["servers"] = json!(["other", "doh"]);
+        assert_eq!(merge(&c, d), Err("dns"));
     }
     #[test]
     fn only_known_uci() {
