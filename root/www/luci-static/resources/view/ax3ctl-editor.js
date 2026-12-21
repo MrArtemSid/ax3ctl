@@ -38,13 +38,10 @@ function preset(c, enable) {
 }
 return view.extend({
     handleSaveApply: null, handleSave: null, handleReset: null,
-    load() { return window.location.protocol === 'https:' ? readConfig('singbox').catch(() => null) : null; },
+    load() { return readConfig('singbox').catch(() => null); },
     render(initial) {
         const title = E('h2', {}, [text('AX3CTL · Конфигурация')]);
-        if (window.location.protocol !== 'https:') {
-            const url = 'https://' + window.location.hostname + window.location.pathname;
-            return E('div', {}, [title, E('p', {}, [text('Для редактора нужен защищённый вход: '), E('a', {href:url}, [text('Открыть LuCI по HTTPS')])])]);
-        }
+        const secure = window.location.protocol === 'https:';
         const box = E('textarea', {spellcheck:'false', autocomplete:'off', autocapitalize:'off', wrap:'off', rows:24,
             'aria-label':'Конфигурация',style:'width:100%;max-width:100%;resize:vertical;font:13px/1.5 monospace;tab-size:2;box-sizing:border-box'});
         const note = E('p', {role:'status','aria-live':'polite'}), info = E('p'), summary = E('strong');
@@ -68,7 +65,10 @@ return view.extend({
         function writable() { return !busy && !!rev && L.hasViewPermission(); }
         function update() {
             box.readOnly = !writable(); refresh.disabled = busy; sb.disabled = busy || target==='singbox'; ax.disabled = busy || target==='ax3ctl';
-            for (const b of extras) { b.disabled = !writable() || target!=='singbox'; b.hidden = target!=='singbox'; }
+            for (const b of extras) {
+                b.disabled = !writable() || target!=='singbox' || (!secure && (b===sub || b===list));
+                b.hidden = target!=='singbox';
+            }
             check.disabled = !writable(); save.disabled = !writable() || checked!==box.value || original===box.value;
         }
         function show(data, message='') {
@@ -100,18 +100,31 @@ return view.extend({
             update();
         }
         async function submit(apply) {
-            if (!writable() || (apply && (checked!==box.value || original===box.value))) return;
+            const raw=box.value;
+            if (!writable() || (apply && (checked!==raw || original===raw))) return;
+            let payload=raw;
             if (target==='singbox') {
-                try { JSON.parse(box.value); } catch {note.textContent=errors.json; return;}
+                let draft;
+                try { draft=JSON.parse(raw); } catch {note.textContent=errors.json; return;}
+                if (!secure) {
+                    for (const items of [draft?.providers, draft?.route?.rule_set]) {
+                        if (!Array.isArray(items) || items.some(item => item?.url != null && item.url !== '@keep')) {
+                            note.textContent='Для передачи новых URL откройте LuCI по HTTPS. Существующие ссылки оставьте как @keep.';
+                            return;
+                        }
+                    }
+                    // Raw JSON can contain duplicate URL keys hidden by a final @keep.
+                    payload=JSON.stringify(draft);
+                }
             }
             if (apply && !window.confirm(target==='singbox' ? 'Перезапустить sing-box? Прервутся текущие соединения. При ошибке запуска будет выполнен откат.' : 'Изменить состояние AX3CTL и автозапуск? При отключении трафик пойдёт напрямую, без VPN.')) return;
-            const sent=box.value; checked=null;busy=true;update();note.textContent=apply?'Применение и проверка…':'Проверка…';
+            checked=null;busy=true;update();note.textContent=apply?'Применение и проверка…':'Проверка…';
             try {
-                const result=await (apply?applyConfig:checkConfig)(target,rev,sent);
+                const result=await (apply?applyConfig:checkConfig)(target,rev,payload);
                 if (result?.ok!==true) {note.textContent=errors[result?.error] || 'Изменения не подтверждены.';return;}
                 if (!apply) {
                     if (result.revision!==rev) {note.textContent=errors.stale;return;}
-                    if (result.changed===true) checked=sent;
+                    if (result.changed===true) checked=raw;
                     note.textContent=checked?'Проверка пройдена. Можно применить.':'Проверка пройдена. Изменений нет.';
                 } else {
                     const data=await readConfig(target);
@@ -123,7 +136,14 @@ return view.extend({
         }
         box.addEventListener('input',()=>{ checked=null; note.textContent='Есть непроверенные изменения.'; update(); });
         const bar=children=>E('div',{style:'display:flex;flex-wrap:wrap;gap:.5em;margin:.75em 0'},children);
+        const controls = [bar([sb,ax,refresh]),info,summary,bar(extras),box,bar([check,save]),note];
         show(initial);
-        return E('div',{},[title,bar([sb,ax,refresh]),info,summary,bar(extras),box,bar([check,save]),note]);
+        if (secure) return E('div',{},[title,...controls]);
+        const url = 'https://' + window.location.hostname + window.location.pathname;
+        const warning = E('p',{class:'alert-message warning'},[
+            text('HTTP не защищает сессию LuCI и настройки от перехвата и подмены. Не вводите секреты. Для новых ссылок подписок и SRS нужен HTTPS. '),
+            E('a',{href:url},[text('Открыть LuCI по HTTPS')])
+        ]);
+        return E('div',{},[title,warning,...controls]);
     }
 });

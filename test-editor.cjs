@@ -46,10 +46,67 @@ async function mount(replies, write=true, protocol='https:') {
     const root=await view.render(await view.load());
     return {root,calls,win,editor:all(root,'textarea')[0],btn:name=>all(root,'button').find(b=>b.textContent===name)};
 }
-test('isolated ACL; no config fetched over cleartext HTTP', async()=>{
+test('configuration tab uses only the editor ACL',()=>{
     assert.deepEqual(acl.read.ubus['luci.ax3ctl'],['editor_read']);
     assert.deepEqual(acl.write.ubus['luci.ax3ctl'],['editor_check','editor_apply']);
-    const h=await mount([],true,'http:'); assert.equal(h.calls.length,0); assert.match(h.root.textContent,/HTTPS/);
+    const menu=JSON.parse(read('usr/share/luci/menu.d/luci-app-ax3ctl-editor.json'));
+    assert.deepEqual(menu['admin/services/ax3ctl/editor'], {
+        title:'Конфигурация',order:20,action:{type:'view',path:'ax3ctl-editor'},depends:{acl:['luci-app-ax3ctl-editor']}
+    });
+});
+test('HTTP opens the masked editor immediately and allows changes with normal readback', async()=>{
+    const replies=[doc(),{ok:true,changed:true,revision:rev},{ok:true,changed:true,revision:rev2}];
+    const h=await mount(replies,true,'http:');
+    assert.deepEqual(h.calls,[['editor_read','singbox']]);
+    assert.equal(h.btn('Продолжить по HTTP'),undefined);
+    assert.match(h.root.textContent,/HTTP не защищает/);
+    const box=h.editor;
+    assert.equal(box.value,doc().text); assert.equal(box.readOnly,false);
+    await h.btn('DoQ → DoH').fire(); replies.push(doc(box.value,rev2));
+    await h.btn('Проверить').fire(); await h.btn('Применить').fire();
+    assert.deepEqual(h.calls.map(c=>c[0]),['editor_read','editor_check','editor_apply','editor_read']);
+    assert.match(h.root.textContent,/Применено/);
+});
+for (const [source, initial] of [
+    ['provider', profile],
+    ['SRS', {...profile,providers:[],route:{rule_set:[{tag:'list',url:'@keep'}]}}]
+]) {
+    test(`HTTP drops duplicate ${source} URL before check and apply, then reads back`,async()=>{
+        const replies=[doc(JSON.stringify(initial)),{ok:true,changed:true,revision:rev},{ok:true,revision:rev2}];
+        const h=await mount(replies,true,'http:');
+        await h.btn('DoQ → DoH').fire();
+        const box=all(h.root,'textarea')[0];
+        const masked=JSON.stringify(JSON.parse(box.value));
+        replies.push(doc(masked,rev2));
+        const raw=box.value.replace('"url": "@keep"','"url": "https://example.org/private",\n      "url": "@keep"');
+        assert.match(raw,/https:\/\//);
+        box.value=raw; await box.fire('input');
+        await h.btn('Проверить').fire();
+        assert.equal(box.value,raw); assert(!h.btn('Применить').disabled);
+        // Even a whitespace-only change without an input event must fail the handler guard.
+        box.value+=' '; await h.btn('Применить').fire(); assert.equal(h.calls.length,2);
+        box.value=raw; await h.btn('Применить').fire();
+        assert.deepEqual(h.calls,[['editor_read','singbox'],['editor_check','singbox',rev,masked],
+            ['editor_apply','singbox',rev,masked],['editor_read','singbox']]);
+        assert.equal(box.value,masked); assert.match(h.root.textContent,/Применено/);
+    });
+}
+test('HTTP refuses new subscription and SRS URLs before RPC, even for manual edits',async()=>{
+    const h=await mount([doc()],true,'http:');
+    const box=all(h.root,'textarea')[0];
+    for (const name of ['+ Подписка','+ Список SRS']) assert(h.btn(name).disabled);
+    for (const change of [ {providers:[{url:'https://example.org/new'}]}, {route:{rule_set:[{url:'https://example.org/list'}]}} ]) {
+        box.value=JSON.stringify({...profile,...change});await box.fire('input');
+        await h.btn('Проверить').fire();await h.btn('Применить').fire();
+        assert.equal(h.calls.length,1);assert.match(h.root.textContent,/HTTPS/);
+    }
+});
+test('HTTPS permits new sources; HTTP read-only stays read-only',async()=>{
+    const h=await mount([doc(),{ok:true,changed:true,revision:rev}]);
+    await h.btn('+ Подписка').fire(); h.editor.value=h.editor.value.replace('https://','https://example.org/sub');
+    await h.btn('Проверить').fire();assert.equal(h.calls[1][0],'editor_check');
+    const ro=await mount([doc()],false,'http:');
+    assert(all(ro.root,'textarea')[0].readOnly);await ro.btn('Проверить').fire();assert.equal(ro.calls.length,1);
 });
 test('draft DoQ keeps fallback and subscriptions; checked before apply, reread',async()=>{
     const replies=[doc(),{ok:true,changed:true,revision:rev},{ok:true,changed:true,revision:rev2}];

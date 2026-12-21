@@ -1,7 +1,7 @@
 {
-    "admin/services/ax3ctl-editor": {
-        "title": "AX3CTL · Конфигурация",
-        "order": 92,
+    "admin/services/ax3ctl/editor": {
+        "title": "Конфигурация",
+        "order": 20,
         "action": { "type": "view", "path": "ax3ctl-editor" },
         "depends": { "acl": [ "luci-app-ax3ctl-editor" ] }
     }

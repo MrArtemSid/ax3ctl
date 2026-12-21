@@ -10,8 +10,9 @@ test('read-only acceleration view sits next to AX3CTL under the same ACL', () =>
 	for (const file of fs.readdirSync(dir).filter(name => name.endsWith('.json')))
 		Object.assign(entries, JSON.parse(fs.readFileSync(`${dir}/${file}`, 'utf8')));
 	assert.equal(entries['admin/services/ax3ctl'].order, 90);
-	assert.deepEqual(entries['admin/services/ax3ctl-hardware'], {
-		title: 'AX3CTL · Ускорение', order: 91,
+	assert.deepEqual(Object.keys(entries).filter(k => /^admin\/services\/ax3ctl[^/]*$/.test(k)), ['admin/services/ax3ctl']);
+	assert.deepEqual(entries['admin/services/ax3ctl/hardware'], {
+		title: 'Ускорение', order: 30,
 		action: { type: 'view', path: 'ax3ctl-hardware' }, depends: { acl: ['luci-app-ax3ctl'] }
 	});
 });

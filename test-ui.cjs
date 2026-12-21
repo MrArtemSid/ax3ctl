@@ -76,7 +76,12 @@ async function mount(replies, write = true) {
 test('main ACL grants telemetry only for read, never editor access', () => {
 	const menu = JSON.parse(read('usr/share/luci/menu.d/luci-app-ax3ctl.json'));
 	const acl = JSON.parse(read('usr/share/rpcd/acl.d/luci-app-ax3ctl.json'));
-	const page = menu['admin/services/ax3ctl'];
+	const parent = menu['admin/services/ax3ctl'];
+	assert.deepEqual(parent.action, { type: 'firstchild' });
+	assert.equal(parent.title, 'AX3CTL');
+	assert.equal(parent.depends?.acl, undefined); // Each tab controls its own write access.
+	const page = menu['admin/services/ax3ctl/overview'];
+	assert.equal(page.order, 10);
 	assert.deepEqual(page.action, { type: 'view', path: 'ax3ctl' });
 	assert.deepEqual(page.depends, { acl: ['luci-app-ax3ctl'] });
 	assert.deepEqual(Object.keys(acl), page.depends.acl);
