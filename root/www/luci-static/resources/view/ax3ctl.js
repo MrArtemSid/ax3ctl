@@ -29,12 +29,13 @@ const services = [
 const text = value => document.createTextNode(value);
 const grid = 'display:grid;gap:1em;grid-template-columns:repeat(auto-fit,minmax(min(100%,18em),1fr))';
 
-// A complete snapshot must describe the same selectors as ax3_services.py, in any order.
+// Reject incomplete snapshots, unknown choices and unavailable current exits.
 function valid(data) {
 	return Object.keys(checks).every(key => typeof data?.[key] === 'boolean') &&
 		Array.isArray(data.services) && data.services.length === services.length &&
 		services.every(([tag, name, allowed]) => {
 			const row = data.services.find(s => s?.tag === tag);
+			if (data.warp_configured === false) allowed = allowed.filter(x => x !== 'warp-v4');
 			return row && allowed.includes(row.now) && Array.isArray(row.choices) &&
 				row.choices.length === allowed.length && allowed.every(c => row.choices.includes(c));
 		});
@@ -93,7 +94,7 @@ return view.extend({
 		const rows = services.map(([tag, name, allowed]) => {
 			const current = E('small');
 			const input = E('select', { class: 'cbi-input-select', 'aria-label': 'Маршрут: ' + name,
-				style: 'width:100%;min-width:0' }, allowed.map(value => E('option', { value }, [text(routes[value])])));
+				style: 'width:100%;min-width:0' });
 			const apply = E('button', { type: 'button', class: 'btn cbi-button cbi-button-apply',
 				'aria-label': 'Применить: ' + name }, [text('Применить')]);
 			const card = E('div', { class: 'cbi-section', style: 'min-width:0;margin:0;display:grid;gap:.6em;padding:1em' }, [
@@ -129,7 +130,7 @@ return view.extend({
 			toggle.indeterminate = enabled == null;
 			state.textContent = enabled == null ? 'Нет данных' : matches(data, true) ? 'Работает · автозапуск включён' :
 				matches(data, false) ? 'Отключён · автозапуск выключен' : 'Состояние не подтверждено · обновите данные';
-			indicators.replaceChildren(...Object.keys(checks).map(key => {
+			indicators.replaceChildren(...Object.keys(checks).filter(key => data?.warp_configured !== false || !['warp_nl', 'warp_ru', 'bypass'].includes(key)).map(key => {
 				const state = typeof data?.[key] !== 'boolean' ? 'нет данных' : data[key] ? 'доступно' : 'недоступно';
 				return E('div', {}, [text(checks[key] + ': '), E('strong', {}, [text(state)])]);
 			}));
@@ -145,10 +146,14 @@ return view.extend({
 				return;
 			}
 			for (const row of rows) {
-				const keepDraft = target && row !== target && changed(row);
-				row.now = data.services.find(s => s.tag === row.tag).now;
+				const service = data.services.find(s => s.tag === row.tag);
+				const draft = row.input.value;
+				const keepDraft = target && row !== target && changed(row) && service.choices.includes(draft);
+				row.allowed = service.choices;
+				row.input.replaceChildren(...row.allowed.map(value => E('option', { value }, [text(routes[value])])));
+				row.now = service.now;
 				row.current.textContent = 'Сейчас: ' + routes[row.now];
-				if (!keepDraft) row.input.value = row.now;
+				row.input.value = keepDraft ? draft : row.now;
 			}
 			cards.replaceChildren(...rows.map(row => row.card));
 			if (target && target.now !== outbound) {

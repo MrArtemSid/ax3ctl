@@ -4,6 +4,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
 use std::process::{Command, ExitCode, Stdio};
 
+#[path = "router/bootstrap.rs"]
+mod bootstrap;
 #[path = "router/editor.rs"]
 mod editor;
 #[path = "router/hardware.rs"]
@@ -28,6 +30,19 @@ fn choices(tag: &str) -> &'static [&'static str] {
         }
         _ => &[],
     }
+}
+fn profile_choices(tag: &str, warp: bool) -> &'static [&'static str] {
+    let all = choices(tag);
+    if warp {
+        all
+    } else {
+        all.strip_suffix(&["warp-v4"]).unwrap_or(all)
+    }
+}
+fn has_warp(c: &Value) -> bool {
+    c["outbounds"]
+        .as_array()
+        .is_some_and(|o| o.iter().any(|b| b["tag"] == "warp-v4"))
 }
 fn permitted(tag: &str, exit: &str) -> bool {
     choices(tag).contains(&exit)
@@ -66,44 +81,79 @@ fn valid(c: &Value) -> bool {
         && c["experimental"]["cache_file"]["path"] == "/etc/ax3ctl/cache.db"
         && c["dns"]["final"] == "dns-remote"
         && i.len() == 2
+        && r.first()
+            .is_some_and(|v| v["action"] == "hijack-dns" && v["inbound"] == "dns-in")
+        && r.get(1)
+            .is_some_and(|v| v["action"] == "hijack-dns" && v["port"] == 53)
+        && o.iter()
+            .any(|b| b["tag"] == "blocked-out" && b["type"] == "block")
         && i.iter()
             .any(|b| b["type"] == "tproxy" && b["listen_port"] == 12346 && b["listen"] == "::")
-        && i.iter()
-            .any(|b| b["tag"] == "dns-in" && b["listen_port"] == 5354 && b["listen"] == "::")
+        && i.iter().any(|b| {
+            b["type"] == "direct"
+                && b["tag"] == "dns-in"
+                && b["listen_port"] == 5354
+                && b["listen"] == "::"
+        })
         && o.iter().any(|b| {
             b["tag"] == "block-check"
                 && b["type"] == "urltest"
                 && (b["outbounds"] == "blocked-out" || b["outbounds"] == json!(["blocked-out"]))
         })
         && SERVICES.iter().all(|&tag| {
+            let exits = profile_choices(tag, has_warp(c));
             o.iter().any(|b| {
                 b["tag"] == tag
                     && b["type"] == "selector"
-                    && b["outbounds"] == json!(choices(tag))
-                    && b["default"].as_str().is_some_and(|s| permitted(tag, s))
+                    && b["outbounds"] == json!(exits)
+                    && b["default"].as_str().is_some_and(|s| exits.contains(&s))
             }) && r.iter().any(|x| x["outbound"] == tag)
         })
 }
-// One-time import only. Never print the config or replace an existing one.
-fn import(from: &str, to: &str) -> Option<()> {
-    let mut cfg = read_json(from)?;
+fn init(to: &str) -> Option<()> {
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .take(8193)
+        .read_to_string(&mut line)
+        .ok()?;
+    if line.len() > 8192 {
+        return None;
+    }
+    let url = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(&line);
+    publish(bootstrap::profile(url)?, to, true)
+}
+// Only publish a complete file. Never follow or overwrite an existing destination.
+fn publish(mut cfg: Value, to: &str, starter: bool) -> Option<()> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")
         .ok()?
         .read_exact(&mut bytes)
         .ok()?;
     let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if !api_config(&mut cfg, &secret) || !valid(&cfg) {
+    if !api_config(&mut cfg, &secret) || !valid(&cfg) || (starter && !editor::editable(&cfg)) {
         return None;
     }
+    let path = std::path::Path::new(to);
+    let dir = path.parent()?.join(".");
+    let tmp = dir.join(format!(".ax3ctl-{}.tmp", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(to)
+        .open(&tmp)
         .ok()?;
-    serde_json::to_writer_pretty(&mut f, &cfg).ok()?;
-    f.sync_all().ok()
+    let result = (|| {
+        serde_json::to_writer_pretty(&mut f, &cfg).ok()?;
+        f.sync_all().ok()?;
+        fs::hard_link(&tmp, path).ok()
+    })();
+    fs::remove_file(tmp).ok()?;
+    File::open(dir).ok()?.sync_all().ok()?;
+    result
 }
 fn output(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd)
@@ -188,7 +238,13 @@ fn select(tag: &str, exit: &str) -> Option<()> {
     if configured() != Some(true) {
         return None;
     }
-    let t = token()?;
+    let cfg = read_json(CONFIG)?;
+    if !valid(&cfg) || !profile_choices(tag, has_warp(&cfg)).contains(&exit) {
+        return None;
+    }
+    let t = cfg["experimental"]["clash_api"]["secret"]
+        .as_str()?
+        .to_owned();
     if now(&t, tag)? != exit {
         api(&t, tag, Some(exit))?;
     }
@@ -255,9 +311,10 @@ fn status() -> Value {
     let provider = api(&t, "block-check", None).is_some_and(|v| {
         read_json(CONFIG).is_some_and(|cfg| editor::active_provider(&cfg, &v["now"]))
     });
+    let warp_configured = read_json(CONFIG).is_some_and(|c| has_warp(&c));
     let services: Vec<_> = SERVICES
         .iter()
-        .map(|&tag| json!({"tag":tag,"now":now(&t,tag).unwrap_or_default(),"choices":choices(tag)}))
+        .map(|&tag| json!({"tag":tag,"now":now(&t,tag).unwrap_or_default(),"choices":profile_choices(tag,warp_configured)}))
         .collect();
     let running = output(
         "/bin/ubus",
@@ -275,13 +332,25 @@ fn status() -> Value {
                 .lines()
                 .any(|s| s == "table inet ax3ctl")
         });
-    json!({"enabled":enabled, "autostart":autostart,"intercepted":intercepted,"running":running,"tproxy":policy && listener(":::12346") && nft.contains("tproxy to :12346"),"dns":listener(":::5354"),"bypass":nft.contains("0x00010000")&&output("/usr/sbin/nft",&["list","chain","inet","fw4","ax3_classify"]).contains("@ax3_bulk4"),"warp_nl":warp("am"),"warp_ru":warp("am_v6"),"provider":provider,"services":services})
+    json!({"warp_configured":warp_configured,"enabled":enabled, "autostart":autostart,"intercepted":intercepted,"running":running,"tproxy":policy && listener(":::12346") && nft.contains("tproxy to :12346"),"dns":listener(":::5354"),"bypass":nft.contains("0x00010000")&&output("/usr/sbin/nft",&["list","chain","inet","fw4","ax3_classify"]).contains("@ax3_bulk4"),"warp_nl":warp("am"),"warp_ru":warp("am_v6"),"provider":provider,"services":services})
 }
 fn start() -> Option<()> {
     if !valid(&read_json(CONFIG)?) {
         return None;
     }
     let _lock = lock()?;
+    // Autostart and respawn do not go through the interactive power helper.
+    let core = "/usr/bin/sing-box";
+    if !Command::new(core)
+        .args(["check", "-D", "/etc/ax3ctl", "-c", CONFIG])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?
+        .success()
+    {
+        return None;
+    }
     if !Command::new("/usr/libexec/ax3ctl-net")
         .arg("up")
         .status()
@@ -290,7 +359,7 @@ fn start() -> Option<()> {
     {
         return None;
     }
-    let _ = Command::new("/usr/bin/sing-box")
+    let _ = Command::new(core)
         .args(["-D", "/etc/ax3ctl", "run", "-c", CONFIG, "--disable-color"])
         .exec();
     None
@@ -350,12 +419,26 @@ fn main() -> ExitCode {
             println!("{}", json!({"ok":rpc_write(method)}))
         }
         ["select", tag, exit] if select(tag, exit).is_some() => (),
-        ["import", from, to] if import(from, to).is_some() => (),
+        ["init", to] if init(to).is_some() => (),
+        ["import", from, to] if read_json(from).and_then(|c| publish(c, to, false)).is_some() => (),
+        ["enable"] if set_enabled(true).is_some() => (),
+        ["disable"] if set_enabled(false).is_some() => (),
+        ["--version"] => println!("ax3ctl {}", env!("CARGO_PKG_VERSION")),
+        ["--help"] => println!("ax3ctl init DEST < subscription.url | import SOURCE DEST | enable | disable | status | select SERVICE EXIT"),
         ["run"] => {
             start();
             return ExitCode::FAILURE;
         }
-        _ => return ExitCode::FAILURE,
+        _ => {
+            eprintln!("{}", match args.as_slice() {
+                ["init", _] => "Профиль не создан. Нужен один HTTPS URL на stdin и новый файл в доступном каталоге.",
+                ["import", _, _] => "Импорт не выполнен. Проверьте формат профиля и путь назначения.",
+                ["enable"] | ["disable"] => "Переключение не подтверждено. Проверьте ax3ctl status, независимый DNS, UCI и /usr/libexec/ax3ctl-net check.",
+                ["select", _, _] => "Маршрут недоступен или выбор не подтверждён API.",
+                _ => "Неверная команда. Справка: ax3ctl --help",
+            });
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -394,7 +477,7 @@ mod tests {
     }
     #[test]
     fn isolated_control_plane() {
-        let mut cfg = json!({"experimental":{"clash_api":{"external_ui":"ui","secret":"old"},"cache_file":{"enabled":true,"path":"/etc/momo/cache.db","store_subscriptions":true}},"route":{"final":"direct-out"}});
+        let mut cfg = json!({"experimental":{"clash_api":{"external_ui":"ui","secret":"old"},"cache_file":{"enabled":true,"path":"/etc/previous/cache.db","store_subscriptions":true}},"route":{"final":"direct-out"}});
         assert!(!api_config(&mut cfg, "short"));
         assert!(api_config(&mut cfg, &"a".repeat(64)));
         assert_eq!(

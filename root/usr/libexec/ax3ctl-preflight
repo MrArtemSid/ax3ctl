@@ -1,0 +1,32 @@
+#!/bin/sh
+# Validate the procd instance and every local binding, never just a port substring.
+set -eu
+case "${1:-}" in check|ready) ;; *) exit 2;; esac
+service=$(ubus call service list '{"name":"ax3ctl","verbose":true}')
+field() { printf '%s\n' "$service" | jsonfilter -e "$1" 2>/dev/null; }
+case "$(field '@')" in '{'*) ;; *) exit 1;; esac
+pids=$(pidof sing-box) || [ "$?" = 1 ]
+owner=
+if [ -n "$pids" ]; then
+    owner=$(field '@.ax3ctl.instances.core.pid')
+    case "$owner" in ''|*[!0-9]*) exit 1;; esac
+    [ "$pids" = "$owner" ]
+    [ "$(field '@.ax3ctl.instances.core.running')" = true ]
+    [ "$(field '@.ax3ctl.instances.core.command[0]')" = /usr/bin/ax3ctl ]
+    [ "$(field '@.ax3ctl.instances.core.command[1]')" = run ]
+    [ "$(readlink "/proc/$owner/exe")" = /usr/bin/sing-box ]
+    argv=$(tr '\000' '\n' <"/proc/$owner/cmdline")
+    [ "$argv" = "$(printf '%s\n' /usr/bin/sing-box -D /etc/ax3ctl run -c /etc/ax3ctl/config.json --disable-color)" ]
+fi
+sockets=$(netstat -lntup)
+printf '%s\n' "$sockets" | awk -v owner="$owner" -v mode="$1" '
+    $1 ~ /^(tcp|udp)6?$/ && $4 ~ /:(5354|12346|19091)$/ {
+        if (!owner || $NF != owner "/sing-box") bad=1
+        seen[substr($1,1,3),$4]=1
+    }
+    END {
+        if (bad) exit 1
+        if (mode == "ready" && !(seen["tcp",":::5354"] && seen["udp",":::5354"] &&
+            seen["tcp",":::12346"] && seen["udp",":::12346"] && seen["tcp","127.0.0.1:19091"])) exit 1
+    }'
+if [ "$1" = ready ]; then echo "$owner"; fi

@@ -1,69 +1,129 @@
 #!/bin/sh
-# Called with a validated boolean under the Rust controller's power lock.
+# Private entry point: the controller holds ax3ctl-power.lock across the call.
 set -eu
 init=/etc/init.d/ax3ctl
+net=/usr/libexec/ax3ctl-net
 case "${1:-}" in 0|1) ;; *) exit 2;; esac
 pending=$(uci changes ax3ctl)
-[ -z "$pending" ] || exit 1
+[ -z "$pending" ]
 before=$(uci -q get ax3ctl.main.enabled)
 case "$before" in 0|1) ;; *) exit 1;; esac
-[ "$(uci -q get momo.config.enabled || :)" != 1 ] || exit 1
-tables=$(nft list tables)
-if printf '%s\n' "$tables" | grep -qx 'table inet momo'; then exit 1; fi
+auto=0; running=0
+if "$init" enabled; then auto=1; fi
+if "$init" running; then running=1; fi
 
 persist() {
     uci set "ax3ctl.main.enabled=$1" && uci commit ax3ctl || {
         uci -q revert ax3ctl.main.enabled || :
         return 1
     }
+    [ "$(uci -q get ax3ctl.main.enabled)" = "$1" ]
 }
 
-# Only enter direct mode on explicit disable. Do not silently drop all DNS
-# when the primary resolver on :5354 disappears.
-backup_dns() {
-    for port in 5055 5053; do
-        grep -qFx "server=127.0.0.1#$port" /var/etc/dnsmasq.conf.* || continue
-        nslookup -type=A -timeout=2 example.org "127.0.0.1:$port" 2>/dev/null | grep -q '^Name:' && return 0
+answers() {
+    reply=$(nslookup -type=A -timeout=2 example.org "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$reply" | grep -q '^Name:'
+}
+
+# Follow the direct includes emitted by OpenWrt, not arbitrary nested configs.
+dns_servers() {
+    [ -f "$1" ] || return 1
+    awk '
+        /^[[:space:]]*(servers-file|conf-file|conf-dir)[[:space:]]*=/ {exit 1}
+        /^[[:space:]]*server[[:space:]]*=/ {print}
+    ' "$1"
+}
+dns_config() {
+    [ -f "$1" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            servers-file=/*|conf-file=/*) dns_servers "${line#*=}" || return 1;;
+            conf-dir=/*)
+                dir=${line#*=}; dir=${dir%%,*}
+                [ -d "$dir" ] || return 1
+                for file in "$dir"/*; do
+                    [ -f "$file" ] || continue
+                    dns_servers "$file" || return 1
+                done;;
+            *) printf '%s\n' "$line";;
+        esac
+    done <"$1"
+}
+
+# A successful lookup via dnsmasq itself proves nothing if it uses our core.
+# In that case probe an unconditional alternative in the *same* instance.
+independent_dns() {
+    for conf in /var/etc/dnsmasq.conf.*; do
+        [ -r "$conf" ] || return 1
+        config=$(dns_config "$conf") || return 1
+        if printf '%s\n' "$config" | grep -Eq '^[[:space:]]*server[[:space:]]*=.*#5354([^0-9]|$)'; then
+            backup=0
+            for port in 5055 5053; do
+                printf '%s\n' "$config" | grep -Fxq "server=127.0.0.1#$port" || continue
+                if answers "127.0.0.1:$port"; then backup=1; break; fi
+            done
+            [ "$backup" = 1 ] || return 1
+        else
+            answers 127.0.0.1 || return 1
+        fi
     done
-    return 1
+}
+
+# Restore the previous intent and boot flag independently. Never tear down a
+# previously enabled interception on a failed repair, even if the core is dead.
+started=0
+rollback() {
+    trap - EXIT INT TERM HUP
+    if [ "$(uci -q get ax3ctl.main.enabled)" != "$before" ]; then
+        persist "$before" || exit 1
+    fi
+    if [ "$auto" = 1 ]; then "$init" enable || :; else "$init" disable || :; fi
+    if [ "$before" = 1 ]; then
+        "$init" start || :
+    elif [ "$started" = 1 ]; then
+        "$init" stop || :
+        "$net" down || :
+    fi
+    exit 1
 }
 
 if [ "$1" = 1 ]; then
-    if [ "$before" = 1 ] && "$init" enabled && "$init" running && nft list table inet ax3ctl >/dev/null 2>&1; then
+    "$net" check
+    if [ "$before" = 0 ]; then
+        [ "$running" = 0 ]; "$net" off
+    elif [ "$auto:$running" = 1:1 ] && "$net" ready >/dev/null; then
         exit 0
     fi
-    nft -c -f /etc/ax3ctl/lan.nft
-    if ! "$init" running; then
-        sing-box check -D /etc/ax3ctl -c /etc/ax3ctl/config.json
+    if [ "$running" = 0 ]; then
+        /usr/bin/sing-box check -D /etc/ax3ctl -c /etc/ax3ctl/config.json
     fi
+    trap rollback EXIT INT TERM HUP
     "$init" enable
     [ "$before" = 1 ] || persist 1
+    started=1
     "$init" start
     "$init" enabled
-    exit 0
+    # procd registration is asynchronous. Require the exact core and sockets.
+    for i in 0 1 2 3 4 5 6; do
+        if "$init" running && "$net" ready >/dev/null; then
+            trap - EXIT INT TERM HUP
+            exit 0
+        fi
+        [ "$i" = 6 ] || sleep 1
+    done
+    exit 1
 fi
 
-if [ "$before" = 0 ] && ! "$init" enabled && ! "$init" running && ! nft list table inet ax3ctl >/dev/null 2>&1; then
+if [ "$before:$running" = 0:0 ] && "$net" off; then
+    [ "$auto" = 0 ] || "$init" disable
     exit 0
 fi
-backup_dns || exit 1
-restore_on_error() {
-    if [ "$before" = 1 ]; then
-        persist 1 || :
-        "$init" enable || :
-        "$init" start || :
-    fi
-}
-trap restore_on_error EXIT
+"$net" owned
+independent_dns || exit 1
+trap rollback EXIT INT TERM HUP
 [ "$before" = 0 ] || persist 0
 "$init" disable
 "$init" stop
-# service_stopped removes only our table and policy rules.
-tables=$(nft list tables)
-if printf '%s\n' "$tables" | grep -qx 'table inet ax3ctl'; then exit 1; fi
-for f in -4 -6; do
-    rules=$(ip "$f" rule show)
-    if printf '%s\n' "$rules" | grep -Eq '^1025:.*lookup 1081( |$)'; then exit 1; fi
-done
+"$net" off
 if "$init" enabled || "$init" running; then exit 1; fi
-trap - EXIT
+trap - EXIT INT TERM HUP

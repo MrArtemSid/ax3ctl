@@ -46,6 +46,13 @@ async function mount(replies, write=true, protocol='https:') {
     const root=await view.render(await view.load());
     return {root,calls,win,editor:all(root,'textarea')[0],btn:name=>all(root,'button').find(b=>b.textContent===name)};
 }
+test('standalone profile does not suggest a missing WARP detour',async()=>{
+    const h=await mount([{...doc(),warp_configured:false}]);
+    const preset=h.btn('DoQ → DoH');
+    assert(preset.hidden && preset.disabled);
+    await preset.fire();
+    assert.equal(h.editor.value,doc().text);
+});
 test('configuration tab uses only the editor ACL',()=>{
     assert.deepEqual(acl.read.ubus['luci.ax3ctl'],['editor_read']);
     assert.deepEqual(acl.write.ubus['luci.ax3ctl'],['editor_check','editor_apply']);

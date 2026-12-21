@@ -160,14 +160,18 @@ fn merge(c: &Value, mut d: Value) -> Result<Value> {
         let allowed = match s["type"].as_str() {
             Some("quic" | "https" | "h3" | "tls" | "fallback") => s["tls"]["insecure"] != true,
             // Only the local https-dns-proxy, with no detour or other dial options.
-            Some("tcp") => {
+            Some("tcp") => [5055, 5053].iter().any(|port| {
                 *s == json!({
-                    "type":"tcp", "tag":"he-local-5055", "server":"127.0.0.1", "server_port":5055
+                    "type":"tcp", "tag":format!("he-local-{port}"),
+                    "server":"127.0.0.1", "server_port":port
                 })
-            }
+            }),
             _ => false,
         };
-        if !allowed || !tags.insert(s["tag"].as_str().ok_or("dns")?) {
+        if !allowed
+            || (s["detour"] == "warp-v4" && !has_warp(&cfg))
+            || !tags.insert(s["tag"].as_str().ok_or("dns")?)
+        {
             return Err("dns");
         }
     }
@@ -176,21 +180,35 @@ fn merge(c: &Value, mut d: Value) -> Result<Value> {
         .find(|s| s["tag"] == "dns-remote" && s["type"] == "fallback")
         .ok_or("dns")?;
     let members = group["servers"].as_array().ok_or("dns")?;
-    if !members.iter().all(|m| {
-        servers
-            .iter()
-            .any(|s| s["tag"] == *m && s["type"] != "fallback")
-    }) || !members.iter().any(|m| {
-        servers
-            .iter()
-            .any(|s| s["tag"] == *m && s["type"] == "https")
-    }) {
+    let local_pair = servers.len() == 3
+        && members.len() == 2
+        && ["he-local-5055", "he-local-5053"].iter().all(|tag| {
+            members.iter().any(|m| m == *tag)
+                && servers
+                    .iter()
+                    .any(|s| s["tag"] == *tag && s["type"] == "tcp")
+        });
+    if !local_pair
+        && (!members.iter().all(|m| {
+            servers
+                .iter()
+                .any(|s| s["tag"] == *m && s["type"] != "fallback")
+        }) || !members.iter().any(|m| {
+            servers
+                .iter()
+                .any(|s| s["tag"] == *m && s["type"] == "https")
+        }))
+    {
         return Err("dns");
     }
     if !valid(&cfg) {
         return Err("policy");
     }
     Ok(cfg)
+}
+
+pub(super) fn editable(c: &Value) -> bool {
+    masked(c).and_then(|d| merge(c, d)).is_ok_and(|v| v == *c)
 }
 
 // Only the UCI grammar owned by AX3CTL, never a shell or a user-supplied path.
@@ -248,7 +266,7 @@ fn invoke(v: &Value, method: &str) -> Result<Value> {
     let c: Value = serde_json::from_str(&raw).map_err(|_| "read")?;
     if read {
         return Ok(
-            json!({"ok":true,"revision":rev,"text":serde_json::to_string_pretty(&masked(&c)?).map_err(|_|"read")?}),
+            json!({"ok":true,"revision":rev,"warp_configured":has_warp(&c),"text":serde_json::to_string_pretty(&masked(&c)?).map_err(|_|"read")?}),
         );
     }
     let cfg = merge(&c, serde_json::from_str(text).map_err(|_| "json")?)?;
@@ -304,11 +322,11 @@ mod tests {
     use super::*;
     fn conf() -> Value {
         let mut c = json!({"experimental":{"clash_api":{"external_controller":API,"secret":"a".repeat(64)},"cache_file":{"path":"/etc/ax3ctl/cache.db"}},
-            "inbounds":[{"type":"tproxy","listen_port":12346,"listen":"::"},{"tag":"dns-in","listen":"::","listen_port":5354}],
+            "inbounds":[{"type":"tproxy","listen_port":12346,"listen":"::"},{"tag":"dns-in","type":"direct","listen":"::","listen_port":5354}],
             "providers":[{"type":"remote","tag":"sub","url":"https://example.org/private","download_detour":"direct-out","override_dialer_options":{"detour":"direct-out"}}],
             "dns":{"final":"dns-remote","servers":[{"tag":"doh","type":"https"},{"tag":"dns-remote","type":"fallback","servers":["doh"]}]},
             "route":{"rules":[{"inbound":"dns-in","action":"hijack-dns"},{"port":53,"action":"hijack-dns"}],"rule_set":[{"type":"remote","tag":"r","url":"https://example.org/secret.srs","http_client":{"detour":"direct-out"}}]},
-            "outbounds":[{"tag":"block-check","type":"urltest","outbounds":["blocked-out"],"providers":"sub"}]});
+            "outbounds":[{"tag":"warp-v4","type":"direct"},{"tag":"blocked-out","type":"block"},{"tag":"block-check","type":"urltest","outbounds":["blocked-out"],"providers":"sub"}]});
         for t in SERVICES {
             c["outbounds"].as_array_mut().unwrap().push(
                 json!({"tag":t,"type":"selector","outbounds":choices(t),"default":choices(t)[0]}),
@@ -362,14 +380,22 @@ mod tests {
             .push(json!({"tag":"q","type":"quic"}));
         d["dns"]["servers"][1]["servers"] = json!(["q", "doh"]);
         let result = merge(&c, d.clone()).unwrap();
-        assert_eq!(result["outbounds"][0]["providers"], json!(["sub", "extra"]));
+        assert_eq!(
+            result["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["tag"] == "block-check")
+                .unwrap()["providers"],
+            json!(["sub", "extra"])
+        );
         assert!(active_provider(&result, &json!("extra/node")));
         assert!(!active_provider(&result, &json!("Compatible")));
         d["dns"]["servers"][2]["tls"] = json!({"insecure":true});
         assert!(merge(&c, d).is_err());
     }
     #[test]
-    fn local_https_dns_proxy_requires_exact_endpoint_and_doh_fallback() {
+    fn single_local_proxy_requires_exact_endpoint_and_doh_fallback() {
         let c = conf();
         let mut d = masked(&c).unwrap();
         let servers = &mut d["dns"]["servers"];
@@ -397,6 +423,28 @@ mod tests {
         assert_eq!(merge(&c, d.clone()), Err("dns"));
         d["dns"]["servers"][2]["tag"] = json!("other");
         d["dns"]["servers"][1]["servers"] = json!(["other", "doh"]);
+        assert_eq!(merge(&c, d), Err("dns"));
+    }
+    #[test]
+    fn local_proxy_pair_without_external_dns() {
+        let c = conf();
+        let mut d = masked(&c).unwrap();
+        d["dns"]["servers"] = json!([
+            {"type":"tcp","tag":"he-local-5055","server":"127.0.0.1","server_port":5055},
+            {"type":"tcp","tag":"he-local-5053","server":"127.0.0.1","server_port":5053},
+            {"type":"fallback","tag":"dns-remote","servers":["he-local-5055","he-local-5053"]}
+        ]);
+        assert_eq!(masked(&merge(&c, d.clone()).unwrap()).unwrap(), d);
+        for (key, val) in [
+            ("server_port", json!(5055)),
+            ("detour", json!("warp-v4")),
+            ("server", json!("127.0.0.2")),
+        ] {
+            let mut bad = d.clone();
+            bad["dns"]["servers"][1][key] = val;
+            assert_eq!(merge(&c, bad), Err("dns"));
+        }
+        d["dns"]["servers"][2]["servers"] = json!(["he-local-5053", "he-local-5053"]);
         assert_eq!(merge(&c, d), Err("dns"));
     }
     #[test]

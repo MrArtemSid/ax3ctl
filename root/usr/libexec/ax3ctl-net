@@ -1,29 +1,119 @@
 #!/bin/sh
+# Serialize controller respawns and explicit teardown. Never adopt live resources
+# by name alone: only an installation from this boot has a stateless snapshot.
 set -eu
-# Avoid 80/81: old manager flushes both on stop even when TUN is off.
-case "${1:-}" in
-up)
-    nft -c -f /etc/ax3ctl/lan.nft
-    for f in -4 -6; do
-        routes=$(ip "$f" route show table 1081 2>/dev/null || :)
-        case "$routes" in ''|'local default dev lo'*) ;; *) exit 1;; esac
-        rules=$(ip "$f" rule show)
-        rules=$(printf '%s\n' "$rules" | awk '$1 == "1025:" { $1=$1; print }')
-        case "$rules" in
-            ''|'1025: from all fwmark 0x80/0xff lookup 1081') ;;
+umask 077
+export LC_ALL=C
+case "${1:-}" in up|check|ready|owned|down|off) ;; *) exit 2;; esac
+exec 8>/var/lock/ax3ctl-net.lock
+flock -x 8
+state=/var/run/ax3ctl.nft
+lan=/etc/ax3ctl/lan.nft
+preflight=/usr/libexec/ax3ctl-preflight
+case "$1" in
+    up|down)
+        pending=$(uci changes ax3ctl); [ -z "$pending" ]
+        enabled=$(uci -q get ax3ctl.main.enabled)
+        case "$1:$enabled" in up:1|down:0) ;; *) exit 1;; esac;;
+esac
+
+tables=$(nft list tables)
+table=0
+if printf '%s\n' "$tables" | grep -Fxq 'table inet ax3ctl'; then
+    live=$(nft -s list table inet ax3ctl)
+    [ -s "$state" ] && [ -n "$live" ] || exit 1
+    printf '%s\n' "$live" | cmp -s - "$state"
+    table=1
+fi
+
+# Inspect both families before the first write. A missing FIB is normal on
+# first use; a failed dump, additional route or qualified rule is not.
+policy() {
+    rules=$(ip "$1" rule show)
+    rule=$(printf '%s\n' "$rules" | awk '
+        { $1=$1 }
+        $1=="1025:" || /lookup 1081([[:space:]]|$)/ || /fwmark 0x0*80(\/0x0*ff)?[[:space:]]/ {
+            print
+        }')
+    case "$rule" in
+        '') ;;
+        '1025: from all fwmark 0x80/0xff lookup 1081') [ -s "$state" ];;
+        *) exit 1;;
+    esac
+    if ! route=$(ip "$1" route show table 1081 2>&1); then
+        case "$route" in
+            'Error: ipv'[46]': FIB table does not exist.'*) route=;;
             *) exit 1;;
         esac
-        ip "$f" route replace local default dev lo table 1081
-        [ -n "$rules" ] || ip "$f" rule add pref 1025 fwmark 0x80/0xff lookup 1081
-    done
-    nft -f /etc/ax3ctl/lan.nft
-    ;;
-down)
-    nft destroy table inet ax3ctl
-    for f in -4 -6; do
-        ip "$f" rule del pref 1025 fwmark 0x80/0xff lookup 1081 2>/dev/null || :
-        ip "$f" route del local default dev lo table 1081 2>/dev/null || :
-    done
-    ;;
-*) exit 2;;
+    fi
+    route=$(printf '%s\n' "$route" | awk 'NF { $1=$1; print }')
+    if [ -n "$route" ]; then
+        [ -s "$state" ]
+        printf '%s\n' "$route" | awk '
+            NR != 1 || !/^local default dev lo( proto boot)?( scope host)?( metric (0|1024))?( pref medium)?$/ {exit 1}'
+    fi
+}
+missing=; present=
+for f in -4 -6; do
+    policy "$f"
+    if [ -z "$route" ]; then missing="$missing route$f"; else present="route$f $present"; fi
+    if [ -z "$rule" ]; then missing="$missing rule$f"; else present="rule$f $present"; fi
+done
+change() {
+    case "$1" in
+        route-*) ip "-${1#route-}" route "$2" local default dev lo table 1081;;
+        rule-*) ip "-${1#rule-}" rule "$2" pref 1025 fwmark 0x80/0xff lookup 1081;;
+    esac
+}
+case "$1" in
+    owned) exit 0;;
+    off) [ "$table" = 0 ] && [ -z "$present" ] || exit 1; exit 0;;
+    down)
+        if [ "$table" = 1 ]; then nft delete table inet ax3ctl; fi
+        for item in $present; do change "$item" del; done
+        rm -f "$state"
+        exit 0;;
 esac
+
+# Ignore only the verified table above, never another transparent proxy.
+ruleset=$(nft -n -s list ruleset)
+printf '%s\n' "$ruleset" | awk '
+    $1=="table" { own=($2=="inet" && $3=="ax3ctl") }
+    !own && (/(^|[[:space:]])tproxy[[:space:]]/ || /redirect to :(5354|12346)([^0-9]|$)/ ||
+        /dport 53[[:space:]].*(redirect|dnat)/) {exit 1}'
+if [ "$1" = ready ]; then
+    [ "$table" = 1 ] && [ -z "$missing" ] || exit 1
+    exec "$preflight" ready
+fi
+"$preflight" check
+nft -c -f "$lan"
+[ "$1" = up ] || exit 0
+
+added=
+created=0
+rollback() {
+    trap - EXIT INT TERM HUP
+    if [ "$created" = 1 ]; then
+        rm -f "$state.new" || :
+        nft delete table inet ax3ctl || exit 1
+    fi
+    for item in $added; do change "$item" del || :; done
+    exit 1
+}
+trap rollback EXIT INT TERM HUP
+for item in $missing; do
+    change "$item" add
+    added="$item $added"
+done
+nft -f "$lan"
+if [ "$table" = 0 ]; then
+    # First activation is not complete until the ownership snapshot is published.
+    created=1
+else
+    # Keep existing interception and its repaired routes on a failed refresh.
+    trap - EXIT INT TERM HUP
+fi
+nft -s list table inet ax3ctl >"$state.new"
+test -s "$state.new"
+mv -f "$state.new" "$state"
+trap - EXIT INT TERM HUP

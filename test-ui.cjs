@@ -99,6 +99,22 @@ test('loads local checks without writing or exposing global form actions', async
 	for (const action of ['handleSaveApply', 'handleSave', 'handleReset']) assert.equal(ui.view[action], null);
 });
 
+test('standalone choices do not expose unavailable exits', async () => {
+    const data = snapshot();
+    data.warp_configured = false;
+    for (const s of data.services) s.choices = s.choices.filter(x => x !== 'warp-v4');
+    const ui = await mount([data]);
+    assert.equal(ui.selects.length, 6);
+    assert.equal(ui.selects[0].disabled, true);
+    assert.equal(ui.selects[4].disabled, false);
+    assert.doesNotMatch(ui.root.textContent, /WARP/);
+    ui.pick(4, 'warp-v4');
+    await ui.apply[4].fire();
+    assert.deepEqual(ui.calls, [['status']]);
+    data.services[0].now = 'warp-v4';
+    assert.equal((await mount([data])).selects.length, 0);
+});
+
 function stopped() {
     const data = snapshot();
     for (const k of ['enabled', 'autostart', 'intercepted', 'running', 'dns', 'tproxy', 'provider', 'bypass']) data[k] = false;

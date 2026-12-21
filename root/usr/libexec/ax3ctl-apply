@@ -9,33 +9,34 @@ flock -n 9 || exit 6
 stage=$(mktemp /tmp/ax3-check.XXXXXX)
 trap 'rm -f "$stage"' EXIT
 cat >"$stage"
-sing-box check -D /etc/ax3ctl -c "$stage"
+/usr/bin/sing-box check -D /etc/ax3ctl -c "$stage"
 unchanged() {
     current=$(sha256sum config.json) || return 1
     [ "${current%% *}" = "$2" ]
 }
 unchanged "$@" || exit 3
 [ "$1" = apply ] || exit 0
-[ -z "$(uci changes ax3ctl)" ] || exit 6
+pending=$(uci changes ax3ctl) || exit 6
+[ -z "$pending" ] || exit 6
 [ "$(uci -q get ax3ctl.main.enabled)" = 1 ] || exit 6
-[ "$(uci -q get momo.config.enabled || :)" != 1 ] || exit 6
 init=/etc/init.d/ax3ctl
-pid() { ubus call service list '{"name":"ax3ctl"}' | jsonfilter -e '@.ax3ctl.instances.core.pid'; }
-old=$(pid); [ -n "$old" ] || exit 6
+net=/usr/libexec/ax3ctl-net
+"$net" check || exit 6
+old=$("$net" ready) || exit 6
 healthy() {
-    id=$(pid) || return 1
+    id=$("$net" ready) || return 1
     [ -n "$id" ] && [ "$id" != "$1" ] || return 1
-    [ "$(readlink "/proc/$id/exe")" = /usr/bin/sing-box ] || return 1
-    netstat -lntup | grep -F "$id/sing-box" | grep -q ':::5354 ' || return 1
-    nslookup -type=A -timeout=2 example.org 127.0.0.1:5354 | grep -q '^Name:' || return 1
+    reply=$(nslookup -type=A -timeout=2 example.org 127.0.0.1:5354) || return 1
+    printf '%s\n' "$reply" | grep -q '^Name:' || return 1
     status=$(/usr/bin/ax3ctl status) || return 1
     for k in running intercepted tproxy dns provider; do
         printf '%s' "$status" | grep -q "\"$k\":true" || return 1
     done
-    [ "$(pid)" = "$id" ]
+    [ "$(/usr/libexec/ax3ctl-preflight ready)" = "$id" ]
 }
-healthy none || exit 6
+healthy none && [ "$old" = "$id" ] || exit 6
 next=$(mktemp .candidate.XXXXXX)
+trap 'rm -f "$stage" "$next"' EXIT
 prev=$(mktemp .previous.XXXXXX)
 trap 'rm -f "$stage" "$next" "$prev"' EXIT
 cp "$stage" "$next"; cmp "$stage" "$next"
@@ -48,8 +49,9 @@ recover() {
     trap - EXIT INT TERM
     rm -f "$stage" "$next"
     mv -f config.previous config.json || exit 5
+    failed=$("$net" ready) || failed=$old
     "$init" restart || exit 5
-    for i in 1 2 3 4 5; do sleep 1; if healthy none; then exit 4; fi; done
+    for i in 1 2 3 4 5; do sleep 1; if healthy "$failed"; then exit 4; fi; done
     exit 5
 }
 trap recover EXIT INT TERM

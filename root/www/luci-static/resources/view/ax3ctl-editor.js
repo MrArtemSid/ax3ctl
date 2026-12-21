@@ -12,7 +12,7 @@ const errors = {
     check: 'sing-box check не принял конфигурацию.', size: 'Слишком большой файл (лимит 48 КиБ).',
     uci: 'Допускается только секция main и enabled со значением 0 или 1.',
     power: 'Не удалось переключить службу. Проверьте её состояние.',
-    dns: 'Проверьте теги DNS, TLS и наличие резерва DoH в dns-remote.',
+    dns: 'Проверьте теги DNS и TLS. Для dns-remote нужен DoH либо пара локальных https-dns-proxy на 5055 и 5053.',
     ruleset: 'Проверьте имена списков, ссылки на них и загрузку через direct-out.',
     provider: 'Нужна удалённая подписка с загрузкой и подключением через direct-out.',
     route: 'Сохраните начальные правила перехвата DNS.',
@@ -45,7 +45,7 @@ return view.extend({
         const box = E('textarea', {spellcheck:'false', autocomplete:'off', autocapitalize:'off', wrap:'off', rows:24,
             'aria-label':'Конфигурация',style:'width:100%;max-width:100%;resize:vertical;font:13px/1.5 monospace;tab-size:2;box-sizing:border-box'});
         const note = E('p', {role:'status','aria-live':'polite'}), info = E('p'), summary = E('strong');
-        let target = 'singbox', rev = '', original = '', checked = null, busy = false;
+        let warp = false, target = 'singbox', rev = '', original = '', checked = null, busy = false;
         const btn = (label, fn, cls='') => {
             const b = E('button', {type:'button', class:'cbi-button '+cls}, [text(label)]);
             b.addEventListener('click', fn); return b;
@@ -53,8 +53,8 @@ return view.extend({
         const sb = btn('sing-box · JSON', () => open('singbox'));
         const ax = btn('AX3CTL · UCI', () => open('ax3ctl'));
         const refresh = btn('Перечитать', () => open(target));
-        const doq = btn('DoQ → DoH', () => modify(c=>preset(c,true)));
-        const doh = btn('Убрать DoQ из цепочки', () => modify(c=>preset(c,false)));
+        const doq = btn('DoQ → DoH', () => warp && modify(c=>preset(c,true)));
+        const doh = btn('Убрать DoQ из цепочки', () => warp && modify(c=>preset(c,false)));
         const sub = btn('+ Подписка', () => modify(c=>c.providers.push({type:'remote',tag:'sub-'+(c.providers.length+1),url:'https://',
             update_interval:'6h',download_detour:'direct-out',override_dialer_options:{detour:'direct-out'},remove_emojis:true})));
         const list = btn('+ Список SRS', () => modify(c=>c.route.rule_set.push({type:'remote',tag:'list-'+(c.route.rule_set.length+1),format:'binary',
@@ -67,12 +67,14 @@ return view.extend({
             box.readOnly = !writable(); refresh.disabled = busy; sb.disabled = busy || target==='singbox'; ax.disabled = busy || target==='ax3ctl';
             for (const b of extras) {
                 b.disabled = !writable() || target!=='singbox' || (!secure && (b===sub || b===list));
-                b.hidden = target!=='singbox';
+                b.hidden = target!=='singbox' || (!warp && (b===doq || b===doh));
+                if (b.hidden) b.disabled = true;
             }
             check.disabled = !writable(); save.disabled = !writable() || checked!==box.value || original===box.value;
         }
         function show(data, message='') {
             checked = null; rev = data?.ok===true && typeof data.text==='string' && /^[a-f0-9]{64}$/.test(data.revision) ? data.revision : '';
+            warp = data?.warp_configured !== false;
             original = box.value = rev ? data.text : '';
             info.textContent = target==='ax3ctl' ? '/etc/config/ax3ctl · enabled: 1 — включить, 0 — прямой выход без VPN. Меняется и автозапуск.' :
                 '/etc/ax3ctl/config.json · Разделы dns, providers и route. @keep сохраняет URL по тегу. Для новой подписки укажите HTTPS вместо шаблона. Она войдёт в block-check. Список привяжите к правилу по тегу. Ключи и остальные разделы остаются на роутере.';
