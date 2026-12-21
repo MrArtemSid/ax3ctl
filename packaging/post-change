@@ -1,0 +1,10 @@
+#!/bin/sh
+# No default_postinst: it enables/starts init scripts even on fresh installs.
+[ -z "${IPKG_INSTROOT:-}" ] && [ "$PWD" = / ] || exit 0
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+rm -rf /tmp/luci-modulecache
+# SIGHUP re-execs rpcd, reloading executable plugins and ACLs. Don't start
+# a stopped daemon or interrupt the running proxy during a package upgrade.
+if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running; then
+    /etc/init.d/rpcd reload || exit 1
+fi

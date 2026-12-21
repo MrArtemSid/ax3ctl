@@ -1,0 +1,16 @@
+0600 etc/ax3ctl/lan.nft
+0600 etc/config/ax3ctl
+0755 etc/init.d/ax3ctl
+0755 usr/libexec/ax3ctl-apply
+0755 usr/libexec/ax3ctl-net
+0755 usr/libexec/ax3ctl-power
+0755 usr/libexec/ax3ctl-preflight
+0755 usr/libexec/rpcd/luci.ax3ctl
+0644 usr/share/luci/menu.d/luci-app-ax3ctl-editor.json
+0644 usr/share/luci/menu.d/luci-app-ax3ctl-hardware.json
+0644 usr/share/luci/menu.d/luci-app-ax3ctl.json
+0644 usr/share/rpcd/acl.d/luci-app-ax3ctl-editor.json
+0644 usr/share/rpcd/acl.d/luci-app-ax3ctl.json
+0644 www/luci-static/resources/view/ax3ctl-editor.js
+0644 www/luci-static/resources/view/ax3ctl-hardware.js
+0644 www/luci-static/resources/view/ax3ctl.js

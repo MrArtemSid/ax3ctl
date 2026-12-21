@@ -1,0 +1,25 @@
+#!/bin/sh
+# apk does not roll back removal when a pre-deinstall script fails.
+[ -z "${IPKG_INSTROOT:-}" ] && [ "$PWD" = / ] || exit 0
+init=/etc/init.d/ax3ctl
+exec 9>/var/lock/ax3ctl-power.lock || exit 1
+flock -x 9 || exit 1
+rc=0
+before=$(uci -q get ax3ctl.main.enabled)
+# service_stopped intentionally keeps interception when enabled. Never commit
+# another writer's pending edits, or flush routing based on a table name alone.
+if [ "$before" = 1 ]; then
+    pending=$(uci changes ax3ctl) && [ -z "$pending" ] &&
+        uci set ax3ctl.main.enabled=0 && uci commit ax3ctl || rc=1
+fi
+if [ -x "$init" ]; then
+    "$init" disable || rc=1
+    if [ "$before" = 1 ] || "$init" running; then
+        "$init" stop || rc=1
+    fi
+fi
+# Also handle a dead instance with owned resources left behind.
+if [ -s /var/run/ax3ctl.nft ]; then
+    /usr/libexec/ax3ctl-net down || rc=1
+fi
+exit "$rc"
